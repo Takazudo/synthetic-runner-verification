@@ -1,0 +1,354 @@
+name: Synthetic lifecycle qualification
+"on":
+  pull_request:
+    types: [opened, synchronize, reopened]
+    paths: [.github/workflows/lifecycle-qualification.yml]
+permissions: {}
+jobs:
+  qualify:
+    if: github.event.repository.private == false && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Supervise isolated synthetic processes from the VM
+        shell: bash
+        env:
+          QUALIFICATION_RUNNER: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          timeout --signal=TERM --kill-after=10s 180s python3 -I -u - <<'PY'
+          PROBE = r'''
+          import json, os, signal, socket, subprocess, sys, threading, time
+          from pathlib import Path
+
+          case = sys.argv[1]
+          clock = time.monotonic
+          def check(ok, msg):
+              if not ok:
+                  raise RuntimeError(msg)
+
+          def event(stage, **fields):
+              print(json.dumps(dict(case=case, stage=stage, **fields)), flush=True)
+
+          def until(fn, seconds=3):
+              end = clock() + seconds
+              while not fn():
+                  check(clock() < end, 'condition expired')
+                  time.sleep(.02)
+
+          def live():
+              return sorted(int(p.name) for p in Path('/proc').iterdir() if p.name.isdigit())
+
+          def verify_empty():
+              until(lambda: live() == [1, os.getpid()])
+              try:
+                  os.waitpid(-1, os.WNOHANG)
+              except ChildProcessError:
+                  event('collected', remaining=live(), children='ECHILD')
+                  return
+              raise RuntimeError('uncollected child')
+
+          check(os.geteuid() == 65534 and os.getppid() == 1, 'uid or init')
+          check(not Path('/var/run/docker.sock').exists(), 'socket')
+          check(socket.if_nameindex() == [(1, 'lo')], 'network')
+          signal.signal(signal.SIGUSR1, lambda *_: globals().update(released=True))
+          released = False
+
+          # New session leader and a separate loopback lease holder. When the leader
+          # exits, PID 1 must adopt and collect the holder. No extra reaper is installed.
+          holder = """
+          import json, os, signal, socket, sys, time
+          from pathlib import Path
+          s = socket.socket()
+          s.bind(('127.0.0.1', 0))
+          if sys.argv[1] != 'orphan':
+              s.listen()
+          s.settimeout(.05)
+          lease = Path('lease')
+          lease.write_text(str(os.getpid()))
+          def stop(*args):
+              global stopping
+              stopping = True
+          stopping = False
+          signal.signal(signal.SIGTERM, stop)
+          Path('temp').write_text(json.dumps([os.getpid(), os.getpgrp(), os.getsid(0), s.getsockname()[1]]))
+          os.replace('temp','listening')
+          while not stopping:
+              if sys.argv[1] == 'orphan':
+                  Path('pulse').write_text(str(time.monotonic_ns()))
+                  time.sleep(.01)
+                  continue
+              try:
+                  conn,_ = s.accept()
+                  with conn:
+                      conn.sendall(b'ok')
+              except TimeoutError:
+                  pass
+          s.close()
+          if sys.argv[1] == 'lease':
+              start = time.monotonic()
+              time.sleep(5.2)
+              lease.unlink()
+              Path('released').write_text(str(time.monotonic()-start))
+          else:
+              lease.unlink()
+          """
+          leader = """
+          import signal, subprocess, sys, time
+          signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+          child = subprocess.Popen([sys.executable, '-IBu', '-c', sys.argv[1], sys.argv[2]])
+          if sys.argv[2] == 'orphan':
+              from pathlib import Path
+              while not Path('pulse').exists():
+                  time.sleep(.01)
+              sys.exit(23)
+          while True:
+              signal.pause()
+          """
+
+          if case == 'poll':
+              # Hold an unlistened port to avoid a race with any other listener.
+              with socket.socket() as idle:
+                  idle.bind(('127.0.0.1', 0))
+                  stop, started, attempts = threading.Event(), threading.Event(), []
+                  def poll():
+                      while not stop.is_set():
+                          with socket.socket() as client:
+                              client.settimeout(.2)
+                              check(client.connect_ex(idle.getsockname()) != 0, 'unexpected listener')
+                          attempts.append(clock())
+                          started.set()
+                          stop.wait(.05)
+                  failures = []
+                  threading.excepthook = lambda args: failures.append(args.exc_type)
+                  thread = threading.Thread(target=poll, daemon=True)
+                  thread.start()
+                  check(started.wait(1), 'poll never started')
+                  event('ready')
+                  until(lambda: released, 10)
+                  begin = clock()
+                  try:
+                      subprocess.Popen(['/absent-synthetic-command'])
+                  except FileNotFoundError as error:
+                      check(error.errno == 2, 'unexpected spawn error')
+                  else:
+                      raise RuntimeError('spawn succeeded')
+                  finally:
+                      stop.set()
+                      thread.join(1)
+                  count = len(attempts)
+                  time.sleep(.15)
+                  check(not failures and not thread.is_alive() and len(attempts) == count, 'poll retained')
+                  event('poll-stopped', attempts=count, elapsed=clock()-begin)
+          else:
+              proc = subprocess.Popen([sys.executable, '-IBu', '-c', leader, holder, case],
+                                      start_new_session=True)
+              until(Path('listening').exists)
+              pid, pgid, sid, port = json.loads(Path('listening').read_text())
+              check(sid == pgid == proc.pid and pid != pgid and os.getpgrp() != pgid, 'group')
+              check(Path('lease').read_text() == str(pid), 'missing lease')
+              if case == 'orphan':
+                  check(proc.wait(2) == 23, 'startup failure')
+                  with socket.socket() as c:
+                      c.settimeout(.2)
+                      check(c.connect_ex(('127.0.0.1', port)) != 0, 'unexpected readiness')
+                  first = Path('pulse').read_text()
+                  until(lambda: Path('pulse').read_text() not in ('', first))
+              else:
+                  with socket.create_connection(('127.0.0.1', port), timeout=1) as c:
+                      check(c.recv(8) == b'ok', 'readiness')
+              if case == 'cancel':
+                  proc.kill()
+                  check(proc.wait(2) == -signal.SIGKILL, 'launcher status')
+              if case != 'lease':
+                  until(lambda: int(Path(f'/proc/{pid}/stat').read_text().split()[3]) == 1)
+                  check(os.getpgid(pid) == pgid, 'lost group')
+              event('ready', leader=pgid, descendant=pid, port=port, adopted=case != 'lease')
+              if case == 'cancel':
+                  # Only the independent VM guard is allowed to terminate this case.
+                  while True:
+                      signal.pause()
+              until(lambda: released, 10)
+              begin = clock()
+              os.killpg(pgid, signal.SIGTERM)
+              if case == 'lease':
+                  check(proc.wait(2) == 0, 'launcher exit')
+                  check(Path('lease').exists(), 'early unlock')
+                  until(lambda: int(Path(f'/proc/{pid}/stat').read_text().split()[3]) == 1)
+              until(lambda: not Path(f'/proc/{pid}').exists(), 9)
+              check(not Path('lease').exists(), 'lease retained')
+              if case == 'lease':
+                  check(float(Path('released').read_text()) >= 5.2 and clock()-begin >= 5.2,
+                        'interrupted natural release')
+              try:
+                  os.killpg(pgid, 0)
+              except ProcessLookupError:
+                  pass
+              else:
+                  raise RuntimeError('group retained')
+              with socket.socket() as c:
+                  c.settimeout(.2)
+                  check(c.connect_ex(('127.0.0.1', port)) != 0, 'listener retained')
+              if case == 'orphan':
+                  last = Path('pulse').read_text()
+                  time.sleep(.1)
+                  check(last and Path('pulse').read_text() == last, 'pulse retained')
+              event('group-gone', elapsed=clock()-begin)
+          verify_empty()
+          '''
+          import json, os, re, select, signal, subprocess as sp, sys, time
+          from pathlib import Path
+
+          image = 'python@sha256:139b4d7d7a59d354cc889099e972f4b3e1652b71ee03209024e74c76660d8ac7'
+          image_id = 'sha256:979e616872f487315bfcbf0363702aec93e81d3caa74ffd134082fa0e0631c68'
+          label = 'synthetic.lifecycle=' + os.environ['GITHUB_RUN_ID'] + '-' + os.environ['GITHUB_RUN_ATTEMPT']
+          clock = time.monotonic
+          outer = clock() + 154
+          deadline = outer
+
+          def check(ok, msg):
+              if not ok:
+                  raise RuntimeError(msg)
+
+          def budget(limit=5):
+              left = deadline - clock()
+              check(left > 0, 'deadline')
+              return min(left, limit)
+
+          def docker(*args, limit=5):
+              return sp.run(['docker', *args], check=True, stdout=sp.PIPE, text=True,
+                            timeout=budget(limit)).stdout.strip()
+
+          def inspect(cid):
+              return json.loads(docker('inspect', cid))[0]
+
+          def events(cid):
+              return [json.loads(line) for line in docker('logs', cid).splitlines()]
+
+          def until(fn):
+              while not fn():
+                  time.sleep(budget(.08))
+
+          def boundary(pid, cid, count, fds):
+              line = Path(f'/proc/{pid}/cgroup').read_text().strip()
+              check(re.fullmatch('0::/(system.slice/docker-' + cid + r'\.scope|docker/' + cid + ')', line), 'cgroup path')
+              root = Path('/sys/fs/cgroup') / line[4:]
+              def read(name):
+                  return (root / name).read_text().strip()
+              quota, period = map(int, read('cpu.max').split())
+              check(quota == period * 2 and read('pids.max') == '256' and
+                    read('memory.max') == '4294967296' and read('memory.swap.max') == '0', 'limits')
+              pids = set(map(int, read('cgroup.procs').split()))
+              check(pid in pids and len(pids) == count and 'populated 1' in read('cgroup.events'), 'live set')
+              for p in pids:
+                  fds.append(os.pidfd_open(p))
+              check(pids == set(map(int, read('cgroup.procs').split())) and
+                    not select.select(fds, [], [], 0)[0], 'unstable population')
+              return root
+
+          def empty(root):
+              try:
+                  return ('populated 0' in (root/'cgroup.events').read_text() and
+                          not (root/'cgroup.procs').read_text().strip())
+              except FileNotFoundError:
+                  return not root.exists()
+
+          def interrupt(*_):
+              raise RuntimeError('external interruption')
+
+          signal.signal(signal.SIGTERM, interrupt)
+          signal.signal(signal.SIGINT, interrupt)
+          check(os.environ.get('QUALIFICATION_RUNNER') == 'github-hosted', 'runner')
+          check(docker('info','--format','{{.CgroupVersion}}') == '2', 'cgroup v2')
+          docker('pull','--platform=linux/amd64', image, limit=55)
+          check(docker('image','inspect','--format','{{.Id}}', image) == image_id, 'image identity')
+          wrapper = """
+          import os, subprocess, sys
+          subprocess.run(['docker','start',sys.argv[1]], check=True, stdout=subprocess.DEVNULL)
+          os.execlp('docker','docker','wait',sys.argv[1])
+          """
+          for case, seconds, population in [('lease',15,4), ('orphan',60,3), ('poll',60,2), ('cancel',15,3)]:
+              cid = docker('create','--pull=never','--label',label,'--network=none','--init',
+                           '--user=65534:65534','--cap-drop=ALL','--security-opt=no-new-privileges',
+                           '--pids-limit=256','--cpus=2','--memory=4g','--memory-swap=4g',
+                           '--read-only','--tmpfs','/tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777',
+                           '--workdir=/tmp','--cgroupns=private',image,'python3','-IBu','-c',PROBE,case)
+              check(re.fullmatch('[0-9a-f]{64}', cid), 'container identity')
+              fds, proc, removed = [], None, False
+              try:
+                  spec = inspect(cid)
+                  h = spec['HostConfig']
+                  check(spec['Image'] == image_id and spec['Config']['User'] == '65534:65534'
+                        and h['Init'] and h['NetworkMode'] == 'none' and h['ReadonlyRootfs']
+                        and not h['Privileged'] and not h['Binds'] and not h['PidMode']
+                        and all(m['Type']=='tmpfs' and m['Destination']=='/tmp' for m in spec['Mounts']),
+                        'container policy')
+                  start = clock()
+                  deadline = min(outer, start + seconds)
+                  proc = sp.Popen([sys.executable,'-I','-c',wrapper,cid], stdout=sp.PIPE, text=True)
+                  def ready():
+                      check(proc.poll() is None, 'early wrapper exit')
+                      return (Path(f'/proc/{proc.pid}/comm').read_text().strip() == 'docker'
+                              and events(cid) != [])
+                  until(ready)
+                  initial = events(cid)
+                  check(len(initial)==1 and initial[0]['stage']=='ready' and initial[0]['case']==case, 'protocol')
+                  root = boundary(inspect(cid)['State']['Pid'], cid, population, fds)
+                  cancel = case == 'cancel'
+                  if cancel:
+                      proc.kill()
+                      output = proc.communicate(timeout=budget())[0]
+                      check(proc.returncode == -signal.SIGKILL and not output and inspect(cid)['State']['Running']
+                            and not select.select(fds, [], [], 0)[0], 'uncertain cancellation')
+                      docker('kill',cid)
+                  else:
+                      docker('kill','--signal=USR1',cid)
+                      output = proc.communicate(timeout=budget(seconds))[0]
+                      check(proc.returncode == 0 and output.strip() == '0', 'wrapper status')
+                  code = 137 if cancel else 0
+                  check(docker('wait',cid) == str(code), 'independent wait')
+                  state = inspect(cid)['State']
+                  check(state['Status']=='exited' and state['Pid']==0 and state['ExitCode']==code
+                        and not state['OOMKilled'] and not state['Error'], 'container status')
+                  until(lambda: len(select.select(fds, [], [], 0)[0]) == population and empty(root))
+                  log = events(cid)
+                  stages = ['ready'] if cancel else ['ready', 'poll-stopped' if case=='poll' else 'group-gone', 'collected']
+                  check([e['stage'] for e in log] == stages and all(e['case']==case for e in log), 'unexpected events')
+                  if not cancel:
+                      check(log[-1]['children']=='ECHILD' and len(log[-1]['remaining'])==2, 'reaping')
+                  elapsed = clock()-start
+                  check(elapsed < seconds, 'case expired')
+                  deadline = outer
+                  docker('rm',cid)
+                  removed = True
+                  check(not docker('ps','-aq','--filter','label='+label), 'residue')
+                  print(json.dumps(dict(case=case, elapsed=elapsed, limit=seconds, wrapper=proc.returncode,
+                        wait=code, pidfdsExited=population, boundary='empty' if root.exists() else 'removed',
+                        removed=True, events=log)))
+              finally:
+                  for fd in fds:
+                      os.close(fd)
+                  if proc is not None and proc.poll() is None:
+                      proc.kill()
+                      proc.wait(timeout=3)
+                  if not removed:
+                      sp.run(['docker','rm','-f',cid],check=True,timeout=8)
+          check(clock() < outer, 'overall budget')
+          PY
+      - name: Fail on any remaining owned container
+        if: always()
+        timeout-minutes: 1
+        shell: bash
+        run: |
+          set -euo pipefail
+          filter="label=synthetic.lifecycle=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          ids=$(timeout 8s docker ps -aq --no-trunc --filter "$filter")
+          if [[ -n "$ids" ]]; then
+            while read -r id; do
+              [[ "$id" =~ ^[a-f0-9]{64}$ ]] || exit 1
+              timeout 10s docker rm -f "$id"
+            done <<< "$ids"
+            echo "Guard residue found. Qualification failed."
+            exit 1
+          fi
+          echo "No labeled containers remaining."
